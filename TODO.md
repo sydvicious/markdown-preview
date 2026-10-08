@@ -170,6 +170,8 @@ This document tracks planned work for MarkdownPreviewApp.
   - `Scripts/release-build.sh` runs `Scripts/run-tests-release.sh` before it archives, and that step has never been run. Watch it at the next release: from Terminal, and from the `Release DMG` target, which finds Homebrew's Node where Terminal finds nvm's.
   - Not yet seen: a failing Mac or simulator test stopping a release, or what `Scripts/run-tests-release.sh` prints for one, and for a build that fails.
 
+### Add more granular progress steps in the release and testing scripts.
+
 ### Set up CI/CD on the new Mac mini.
   - Run a build server on the M5 Pro Mac mini, and set up a CI/CD system on it. Probably Jenkins; not decided.
   - What it would run: `Scripts/run-tests-mac.sh`.
