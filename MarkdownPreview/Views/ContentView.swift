@@ -735,7 +735,8 @@ struct ContentView: View {
                     adoptSystemFindQueryIfChanged()
                 }
                 syncCommandCenter()
-            }
+            },
+            focusRequest: viewModel.focusRequest
         )
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
@@ -833,9 +834,10 @@ struct ContentView: View {
     /// divider can still be dragged rightwards and squeeze the pane on its own.
     /// Placeholder strings for the two search fields. Shared with the AppKit
     /// responder classifier in `MacFirstResponderSinkNSView`, which identifies a
-    /// focused field by its placeholder — keep them unique.
-    fileprivate static let listSearchFieldPlaceholder = "Search files"
-    fileprivate static let detailSearchFieldPlaceholder = "Search in file"
+    /// focused field by its placeholder, and with `MacSearchFieldFocus`, which
+    /// finds a field by it to focus it — keep them unique.
+    static let listSearchFieldPlaceholder = "Search files"
+    static let detailSearchFieldPlaceholder = "Search in file"
 
     private static let searchFieldMinimumWidth: CGFloat = 180
 
@@ -1027,6 +1029,10 @@ struct ContentView: View {
     /// Applies a view-model focus request to the View's `@FocusState`. On macOS
     /// the assignment is retried a few times because SwiftUI can drop a
     /// programmatic focus change before the field is ready to receive it.
+    ///
+    /// On macOS `MacFirstResponderSinkNSView` applies the same request through
+    /// AppKit, which is what reaches the detail field when it is in the title
+    /// bar; `@FocusState` cannot.
     private func applyFocus(_ field: SearchField?) {
         pendingSearchFocusTask?.cancel()
         focusedSearchField = field
@@ -1182,21 +1188,110 @@ private struct CompactControlSize: ViewModifier {
 }
 
 #if os(macOS)
+/// Moves keyboard focus into one of the two search fields at the AppKit level.
+///
+/// `@FocusState` cannot reach the "Search in file" field while it sits in the
+/// title bar. There it is hosted in an `NSToolbarItem`, outside SwiftUI's focus
+/// scope, so `focusedSearchField = .detail` changed nothing and Find appeared to
+/// do nothing but flash the menu bar. With the field in the detail pane,
+/// `@FocusState` works; this works in both places.
+///
+/// A field is found by its placeholder, the same way
+/// `MacFirstResponderSinkNSView` tells which field holds focus.
+enum MacSearchFieldFocus {
+    /// Makes the window's `field` search field first responder. Returns whether
+    /// it did; with no such field, focus is left where it was.
+    @discardableResult
+    static func focus(_ field: SearchField, in window: NSWindow) -> Bool {
+        guard let textField = textField(for: field, in: window),
+              let hostWindow = textField.window else { return false }
+        return hostWindow.makeFirstResponder(textField)
+    }
+
+    /// Moves focus from whichever search field `responder` belongs to into the
+    /// other one: what Tab and Shift-Tab do in a search field. Returns whether
+    /// it did. With neither field focused, or the other field not in the
+    /// window — there is no detail field without a document — nothing moves.
+    @discardableResult
+    static func focusOtherField(from responder: NSResponder?, in window: NSWindow) -> Bool {
+        switch searchField(forResponder: responder) {
+        case .list: focus(.detail, in: window)
+        case .detail: focus(.list, in: window)
+        case nil: false
+        }
+    }
+
+    /// Which search field `responder` belongs to, if either.
+    ///
+    /// A focused `NSTextField`'s first responder is normally the window's
+    /// field editor — an `NSTextView` whose delegate is the field itself. The
+    /// field also holds first responder directly for an instant while its field
+    /// editor is being installed; classify both, so the handoff between fields
+    /// does not report a transient "no field focused".
+    static func searchField(forResponder responder: NSResponder?) -> SearchField? {
+        let field: NSTextField?
+        if let fieldEditor = responder as? NSTextView {
+            field = fieldEditor.delegate as? NSTextField
+        } else {
+            field = responder as? NSTextField
+        }
+        switch field?.placeholderString {
+        case ContentView.listSearchFieldPlaceholder: return .list
+        case ContentView.detailSearchFieldPlaceholder: return .detail
+        default: return nil
+        }
+    }
+
+    private static func textField(for field: SearchField, in window: NSWindow) -> NSTextField? {
+        let placeholder = switch field {
+        case .list: ContentView.listSearchFieldPlaceholder
+        case .detail: ContentView.detailSearchFieldPlaceholder
+        }
+        // The toolbar items' own views are searched as well as the window's
+        // frame view, which holds the title bar: in full screen the toolbar is
+        // moved into a window of its own, out of this one's view tree.
+        let toolbarViews = window.toolbar?.items.compactMap(\.view) ?? []
+        let windowViews = [window.contentView?.superview ?? window.contentView].compactMap { $0 }
+        for root in toolbarViews + windowViews {
+            if let found = textField(withPlaceholder: placeholder, in: root) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private static func textField(withPlaceholder placeholder: String, in view: NSView) -> NSTextField? {
+        if let textField = view as? NSTextField, textField.placeholderString == placeholder {
+            return textField
+        }
+        for subview in view.subviews {
+            if let found = textField(withPlaceholder: placeholder, in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+}
+
 private struct MacFirstResponderSinkView: NSViewRepresentable {
     var onDelete: () -> Void = {}
     var onSearchFieldFocusChange: (SearchField?) -> Void = { _ in }
+    var focusRequest: SearchFocusRequest?
 
     func makeNSView(context: Context) -> MacFirstResponderSinkNSView {
         let view = MacFirstResponderSinkNSView(frame: .zero)
         view.setAccessibilityElement(false)
         view.onDelete = onDelete
         view.onSearchFieldFocusChange = onSearchFieldFocusChange
+        // A request made before this view existed is not acted on now.
+        view.lastAppliedFocusToken = focusRequest?.token
         return view
     }
 
     func updateNSView(_ nsView: MacFirstResponderSinkNSView, context: Context) {
         nsView.onDelete = onDelete
         nsView.onSearchFieldFocusChange = onSearchFieldFocusChange
+        nsView.applyFocusRequestIfNew(focusRequest)
     }
 }
 
@@ -1204,6 +1299,39 @@ private final class MacFirstResponderSinkNSView: NSView {
     var onDelete: () -> Void = {}
     override var acceptsFirstResponder: Bool { true }
     override var canBecomeKeyView: Bool { true }
+
+    /// The token of the last focus request acted on, so a request is applied
+    /// once and not again on every SwiftUI update.
+    var lastAppliedFocusToken: Int?
+    private var pendingFocusTask: Task<Void, Never>?
+
+    /// Puts focus into the requested search field through AppKit, which
+    /// reaches the title-bar field that `@FocusState` cannot (see
+    /// `MacSearchFieldFocus`). `ContentView.applyFocus` still sets
+    /// `@FocusState` as well; for a field both can reach they agree.
+    ///
+    /// Retried on the same schedule as `applyFocus`, because the field may not
+    /// be in the window yet — a document just opened, or the detail search
+    /// just moved between the title bar and the pane. A request for no field
+    /// is left to `@FocusState`.
+    func applyFocusRequestIfNew(_ request: SearchFocusRequest?) {
+        guard let request, request.token != lastAppliedFocusToken else { return }
+        lastAppliedFocusToken = request.token
+        pendingFocusTask?.cancel()
+        guard let field = request.field else { return }
+        pendingFocusTask = Task { @MainActor [weak self] in
+            let delays: [UInt64] = [0, 20_000_000, 80_000_000]
+            for delay in delays {
+                if delay == 0 {
+                    await Task.yield()
+                } else {
+                    try? await Task.sleep(nanoseconds: delay)
+                }
+                guard !Task.isCancelled, let window = self?.window else { return }
+                if MacSearchFieldFocus.focus(field, in: window) { return }
+            }
+        }
+    }
 
     /// Reports which search field, if any, holds the AppKit first responder.
     ///
@@ -1218,37 +1346,51 @@ private final class MacFirstResponderSinkNSView: NSView {
     private var lastReportedField: SearchField?
     private var hasReportedField = false
 
-    /// A focused `NSTextField`'s first responder is normally the window's
-    /// field editor — an `NSTextView` whose delegate is the field itself. The
-    /// field also holds first responder directly for an instant while its field
-    /// editor is being installed; classify both, so the handoff between fields
-    /// does not report a transient "no field focused".
-    private static func searchField(forResponder responder: NSResponder?) -> SearchField? {
-        let field: NSTextField?
-        if let fieldEditor = responder as? NSTextView {
-            field = fieldEditor.delegate as? NSTextField
-        } else {
-            field = responder as? NSTextField
-        }
-        switch field?.placeholderString {
-        case ContentView.listSearchFieldPlaceholder: return .list
-        case ContentView.detailSearchFieldPlaceholder: return .detail
-        default: return nil
-        }
-    }
-
     private func reportFirstResponder(_ responder: NSResponder?) {
-        let field = Self.searchField(forResponder: responder)
+        let field = MacSearchFieldFocus.searchField(forResponder: responder)
         guard !hasReportedField || field != lastReportedField else { return }
         hasReportedField = true
         lastReportedField = field
         onSearchFieldFocusChange(field)
     }
 
+    private var tabMonitor: Any?
+
+    /// Tab and Shift-Tab in either search field go to the other one.
+    ///
+    /// The window's key-view loop cannot do it: the detail field is in the
+    /// title bar whenever the window is wide, and a toolbar item is outside the
+    /// loop, so Tab from either field never reached the other. The keys are
+    /// taken before the field editor sees them, and only when a search field
+    /// has focus and the other field is there to go to; otherwise the event
+    /// goes on as usual. Control- and Option-Tab are left alone, as is Tab
+    /// while an input method is composing text.
+    private func handleTab(_ event: NSEvent, in window: NSWindow) -> Bool {
+        let tabKeyCode: UInt16 = 48
+        guard event.keyCode == tabKeyCode, event.window === window else { return false }
+        let modifiers = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.shift, .capsLock])
+        guard modifiers.isEmpty else { return false }
+        if let fieldEditor = window.firstResponder as? NSTextView, fieldEditor.hasMarkedText() {
+            return false
+        }
+        return MacSearchFieldFocus.focusOtherField(from: window.firstResponder, in: window)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         firstResponderObservation = nil
+        if let tabMonitor {
+            NSEvent.removeMonitor(tabMonitor)
+            self.tabMonitor = nil
+        }
         guard let window else { return }
+
+        tabMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let window = self.window else { return event }
+            return self.handleTab(event, in: window) ? nil : event
+        }
         // A window becoming key hands focus to its `initialFirstResponder`,
         // which defaults to the first field in the key-view loop — the file-list
         // search field. Launching the app, or just switching back to it, then

@@ -3,6 +3,10 @@
 
 # Changelog
 
+## 0.12
+
+- (macOS) Find (`Command-F`) puts the cursor in the search field when that field is in the title bar. It did nothing there, because SwiftUI could not move focus into a field hosted in the toolbar; it is now focused through AppKit.
+
 ## 0.11
 
 - Dragging a selection in the preview of a long document keeps up with the pointer. Each time the selection changed, the page looked at every block it has and asked of every piece of text whether the selection touched it: 400 to 800 ms for a 1.4 MB document, twice for each change. It now finds the first and last block the selection touches and looks at those; the blocks between are selected whole. The app, for its part, read every block the page reported to find where the selection fell in the source, a third of a second for a selection across a thousand blocks and over a second for a document selected whole, and reads only the first and the last. Both are about a millisecond now, and 13 ms in the page for a whole document.
